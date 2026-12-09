@@ -1,0 +1,282 @@
+#!/usr/bin/lua
+
+local sqlite3 = require("luasql.sqlite3")
+local env = sqlite3.sqlite3()
+local db = env:connect("/etc/wifi_voucher/portal.db")
+
+math.randomseed(os.time())
+
+local function clean(str)
+	if not str then return "" end
+	return str:gsub("[^%w%-%_]", "")
+end
+
+local function sql_esc(s)
+	if not s then return "" end
+	return tostring(s):gsub("'", "''")
+end
+
+local function html_escape(s)
+	if not s then return "" end
+	return tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;")
+end
+
+local function url_decode(s)
+	if not s then return "" end
+	return s:gsub("+", " "):gsub("%%(%x%x)", function(h)
+		return string.char(tonumber(h, 16))
+	end)
+end
+
+local function parse_params(str)
+	local t = {}
+	if not str then return t end
+	for k, v in str:gmatch("([^&=]+)=([^&=]*)") do
+		t[url_decode(k)] = url_decode(v)
+	end
+	return t
+end
+
+local function gen_code(prefix)
+	local chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	local res = ""
+	for i = 1, 6 do
+		local idx = math.random(1, #chars)
+		res = res .. chars:sub(idx, idx)
+	end
+	return (prefix ~= "" and (prefix .. "-") or "") .. res
+end
+
+local function get_setting(key)
+	local cur = db:execute("SELECT value FROM settings WHERE key='" .. clean(key) .. "'")
+	local row = cur:fetch({}, "a")
+	cur:close()
+	return row and row.value or ""
+end
+
+local method = os.getenv("REQUEST_METHOD") or "GET"
+local post = {}
+if method == "POST" then
+	local len = tonumber(os.getenv("CONTENT_LENGTH")) or 0
+	if len > 0 and len < 16384 then
+		post = parse_params(io.read(len))
+	end
+end
+
+local cookie_str = os.getenv("HTTP_COOKIE") or ""
+local sess_token = cookie_str:match("adm_sess=([%w]+)")
+local valid_sess = nil
+local sf = io.open("/tmp/wifi_adm_sess", "r")
+if sf then
+	valid_sess = sf:read("*l")
+	sf:close()
+end
+
+local is_logged_in = (sess_token and valid_sess and sess_token == valid_sess)
+local msg = ""
+
+if method == "POST" and post.action == "login" then
+	local pass = get_setting("admin_pass")
+	if post.password == pass then
+		local new_tok = gen_code("") .. gen_code("")
+		local wf = io.open("/tmp/wifi_adm_sess", "w")
+		if wf then wf:write(new_tok) wf:close() end
+		print("Set-Cookie: adm_sess=" .. new_tok .. "; Path=/\r\n")
+		is_logged_in = true
+	else
+		msg = "ভুল পাসওয়ার্ড!"
+	end
+end
+
+if method == "POST" and post.action == "logout" then
+	os.remove("/tmp/wifi_adm_sess")
+	print("Set-Cookie: adm_sess=deleted; Path=/\r\n")
+	is_logged_in = false
+end
+
+if is_logged_in and method == "POST" then
+	if post.action == "approve_req" then
+		local rid = tonumber(post.req_id)
+		if rid then
+			local cur = db:execute(string.format(
+				"SELECT r.*, p.duration_mins, p.up_kbps, p.down_kbps FROM requests r JOIN packages p ON r.package_id = p.id WHERE r.id=%d", rid
+			))
+			local req = cur:fetch({}, "a")
+			cur:close()
+			if req and req.status == "pending" then
+				local vcode = gen_code("PAY")
+				db:execute(string.format(
+					"INSERT INTO vouchers (code, package_id, status, used_by_mac, used_at) VALUES ('%s', %d, 'used', '%s', CURRENT_TIMESTAMP)",
+					vcode, tonumber(req.package_id), clean(req.client_mac)
+				))
+				db:execute(string.format(
+					"UPDATE requests SET status='approved', voucher_code='%s' WHERE id=%d", vcode, rid
+				))
+				os.execute(string.format("ndsctl auth %s %d %d %d >/dev/null 2>&1", req.client_mac, tonumber(req.duration_mins), tonumber(req.up_kbps), tonumber(req.down_kbps)))
+				msg = "রিকোয়েস্ট #" .. rid .. " অ্যাপ্রুভ করা হয়েছে! (ভাউচার: " .. vcode .. ")"
+			end
+		end
+	elseif post.action == "reject_req" then
+		local rid = tonumber(post.req_id)
+		if rid then
+			db:execute("UPDATE requests SET status='rejected' WHERE id=" .. rid)
+			msg = "রিকোয়েস্ট #" .. rid .. " বাতিল করা হয়েছে।"
+		end
+	elseif post.action == "gen_vouchers" then
+		local pkg_id = tonumber(post.package_id)
+		local qty = tonumber(post.qty) or 1
+		if qty > 100 then qty = 100 end
+		local prefix = clean(post.prefix):upper()
+		local manual = clean(post.manual_code):upper()
+		if pkg_id then
+			if manual ~= "" then
+				db:execute(string.format("INSERT OR IGNORE INTO vouchers (code, package_id) VALUES ('%s', %d)", manual, pkg_id))
+				msg = "ম্যানুয়াল ভাউচার '" .. manual .. "' তৈরি হয়েছে।"
+			else
+				for i = 1, qty do
+					local c = gen_code(prefix ~= "" and prefix or "WF")
+					db:execute(string.format("INSERT OR IGNORE INTO vouchers (code, package_id) VALUES ('%s', %d)", c, pkg_id))
+				end
+				msg = qty .. "টি নতুন ভাউচার তৈরি হয়েছে!"
+			end
+		end
+	elseif post.action == "del_voucher" then
+		local vid = tonumber(post.vid)
+		if vid then db:execute("DELETE FROM vouchers WHERE id=" .. vid) end
+	elseif post.action == "save_settings" then
+		db:execute("UPDATE settings SET value='" .. sql_esc(post.portal_title) .. "' WHERE key='portal_title'")
+		db:execute("UPDATE settings SET value='" .. sql_esc(post.bkash_number) .. "' WHERE key='bkash_number'")
+		db:execute("UPDATE settings SET value='" .. sql_esc(post.nagad_number) .. "' WHERE key='nagad_number'")
+		if post.new_pass and post.new_pass ~= "" then
+			db:execute("UPDATE settings SET value='" .. sql_esc(post.new_pass) .. "' WHERE key='admin_pass'")
+		end
+		msg = "সেটিংস সেভ করা হয়েছে!"
+	end
+end
+
+print("Content-Type: text/html; charset=utf-8\r\n\r\n")
+print([[<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>রায়হান ওয়াইফাই জোন - Admin</title>
+<style>
+* { box-sizing: border-box; font-family: system-ui, sans-serif; }
+body { background: #0f172a; color: #e2e8f0; margin: 0; padding: 15px; }
+.wrap { max-width: 960px; margin: 0 auto; }
+.topbar { display: flex; justify-content: space-between; align-items: center; background: #1e293b; padding: 15px 20px; border-radius: 12px; margin-bottom: 20px; border: 1px solid #334155; }
+.card { background: #1e293b; padding: 20px; border-radius: 12px; margin-bottom: 20px; border: 1px solid #334155; overflow-x: auto; }
+h2 { margin-top: 0; color: #38bdf8; font-size: 18px; }
+table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+th, td { padding: 10px; text-align: left; border-bottom: 1px solid #334155; }
+th { color: #94a3b8; }
+input, select { padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; margin-right: 6px; margin-bottom: 8px; }
+.btn { padding: 8px 14px; border: none; border-radius: 6px; background: #0284c7; color: #fff; cursor: pointer; font-weight: 600; font-size: 13px; }
+.btn-g { background: #16a34a; }
+.btn-r { background: #dc2626; }
+.msg { background: rgba(2,132,199,0.2); border: 1px solid #38bdf8; padding: 10px; border-radius: 8px; margin-bottom: 15px; }
+@media print { .no-print { display: none; } body { background: #fff; color: #000; } .card { border: 1px solid #000; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+]])
+
+if not is_logged_in then
+	print([[
+	<div class="card" style="max-width:360px; margin:60px auto;">
+		<h2>রায়হান ওয়াইফাই জোন - Admin</h2>
+		]] .. (msg ~= "" and ('<div class="msg">' .. html_escape(msg) .. '</div>') or "") .. [[
+		<form method="POST">
+			<input type="hidden" name="action" value="login">
+			<input type="password" name="password" placeholder="অ্যাডমিন পাসওয়ার্ড" style="width:100%;" required>
+			<button class="btn" style="width:100%;">লগইন</button>
+		</form>
+	</div></div></body></html>]])
+	db:close() env:close()
+	return
+end
+
+print([[
+<div class="topbar no-print">
+	<b style="color:#38bdf8; font-size:18px;">রায়হান ওয়াইফাই জোন - Admin</b>
+	<form method="POST" style="margin:0;"><input type="hidden" name="action" value="logout"><button class="btn btn-r">লগআউট</button></form>
+</div>
+]])
+
+if msg ~= "" then print('<div class="msg no-print">' .. html_escape(msg) .. '</div>') end
+
+print('<div class="card no-print"><h2>পেন্ডিং বিকাশ/নগদ রিকোয়েস্ট</h2><table><tr><th>ID</th><th>প্যাকেজ</th><th>মাধ্যম</th><th>নম্বর</th><th>TrxID</th><th>MAC</th><th>অ্যাকশন</th></tr>')
+local rcur = db:execute("SELECT r.*, p.name AS pkg_name FROM requests r JOIN packages p ON r.package_id = p.id WHERE r.status='pending' ORDER BY r.id DESC")
+local rrow = rcur:fetch({}, "a")
+while rrow do
+	print(string.format([[
+		<tr>
+			<td>#%d</td><td>%s</td><td>%s</td><td>%s</td><td><b>%s</b></td><td>%s</td>
+			<td>
+				<form method="POST" style="display:inline;"><input type="hidden" name="action" value="approve_req"><input type="hidden" name="req_id" value="%d"><button class="btn btn-g">Approve</button></form>
+				<form method="POST" style="display:inline;"><input type="hidden" name="action" value="reject_req"><input type="hidden" name="req_id" value="%d"><button class="btn btn-r">Reject</button></form>
+			</td>
+		</tr>
+	]], rrow.id, html_escape(rrow.pkg_name), html_escape(rrow.method), html_escape(rrow.phone), html_escape(rrow.trxid), html_escape(rrow.client_mac), rrow.id, rrow.id))
+	rrow = rcur:fetch({}, "a")
+end
+rcur:close()
+print('</table></div>')
+
+local pkg_opts = ""
+local pcur = db:execute("SELECT * FROM packages ORDER BY price ASC")
+local prow = pcur:fetch({}, "a")
+while prow do
+	pkg_opts = pkg_opts .. string.format('<option value="%d">%s (%d Tk)</option>', prow.id, html_escape(prow.name), prow.price)
+	prow = pcur:fetch({}, "a")
+end
+pcur:close()
+
+print(string.format([[
+<div class="card no-print">
+	<h2>ভাউচার তৈরি করুন (অটো / ম্যানুয়াল)</h2>
+	<form method="POST">
+		<input type="hidden" name="action" value="gen_vouchers">
+		<select name="package_id">%s</select>
+		<input type="number" name="qty" value="10" min="1" max="100" style="width:80px;" placeholder="পরিমাণ">
+		<input type="text" name="prefix" value="WF" style="width:80px;" placeholder="Prefix">
+		<input type="text" name="manual_code" placeholder="ম্যানুয়াল কোড (ঐচ্ছিক)">
+		<button class="btn btn-g">তৈরি করুন</button>
+	</form>
+</div>
+]], pkg_opts))
+
+print('<div class="card"><h2>ভাউচার তালিকা <button class="btn no-print" style="float:right;" onclick="window.print()">প্রিন্ট করুন</button></h2><table><tr><th>কোড</th><th>প্যাকেজ</th><th>দাম</th><th>স্ট্যাটাস</th><th>MAC</th><th class="no-print">ডিলিট</th></tr>')
+local vcur = db:execute("SELECT v.*, p.name AS pkg_name, p.price FROM vouchers v JOIN packages p ON v.package_id = p.id ORDER BY v.id DESC LIMIT 100")
+local vrow = vcur:fetch({}, "a")
+while vrow do
+	print(string.format([[
+		<tr>
+			<td><b style="color:#38bdf8; font-size:15px;">%s</b></td><td>%s</td><td>%d Tk</td><td>%s</td><td>%s</td>
+			<td class="no-print"><form method="POST" style="margin:0;"><input type="hidden" name="action" value="del_voucher"><input type="hidden" name="vid" value="%d"><button class="btn btn-r">X</button></form></td>
+		</tr>
+	]], html_escape(vrow.code), html_escape(vrow.pkg_name), vrow.price, html_escape(vrow.status), html_escape(vrow.used_by_mac or "-"), vrow.id))
+	vrow = vcur:fetch({}, "a")
+end
+vcur:close()
+print('</table></div>')
+
+print(string.format([[
+<div class="card no-print">
+	<h2>সিস্টেম ও বিকাশ/নগদ সেটিংস</h2>
+	<form method="POST">
+		<input type="hidden" name="action" value="save_settings">
+		পোর্টালের নাম: <input type="text" name="portal_title" value="%s" style="width:220px;"><br>
+		bKash নম্বর: <input type="text" name="bkash_number" value="%s" style="width:220px;"><br>
+		Nagad নম্বর: <input type="text" name="nagad_number" value="%s" style="width:220px;"><br>
+		নতুন অ্যাডমিন পাসওয়ার্ড: <input type="password" name="new_pass" placeholder="পরিবর্তন করতে চাইলে লিখুন" style="width:220px;"><br>
+		<button class="btn">সেভ করুন</button>
+	</form>
+</div>
+]], html_escape(get_setting("portal_title")), html_escape(get_setting("bkash_number")), html_escape(get_setting("nagad_number"))))
+
+print('</div></body></html>')
+db:close()
+env:close()

@@ -22,16 +22,15 @@ jobs:
 
       - name: Prepare Files & Build Firmware Image
         run: |
-          mkdir -p files/etc/config files/etc/uci-defaults files/www/portal/cgi-bin
+          mkdir -p files/etc/config files/etc/uci-defaults files/www/cgi-bin
           cp "$(find .github -type f -name 'opennds' | head -n 1)" files/etc/config/opennds
-          cp "$(find .github -type f -name 'uhttpd' | head -n 1)" files/etc/config/uhttpd
           cp "$(find .github -type f -name '99-raihan-wifi' | head -n 1)" files/etc/uci-defaults/99-raihan-wifi
-          cp "$(find .github -type f -name 'portal' | head -n 1)" files/www/portal/cgi-bin/portal
-          cp "$(find .github -type f -name 'admin' | head -n 1)" files/www/portal/cgi-bin/admin
-          chmod +x files/etc/uci-defaults/99-raihan-wifi files/www/portal/cgi-bin/portal files/www/portal/cgi-bin/admin
+          cp "$(find .github -type f -name 'portal' | head -n 1)" files/www/cgi-bin/portal
+          cp "$(find .github -type f -name 'admin' | head -n 1)" files/www/cgi-bin/admin
+          chmod +x files/etc/uci-defaults/99-raihan-wifi files/www/cgi-bin/portal files/www/cgi-bin/admin
           cd openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64
           make image PROFILE="cudy_wr1300-v1" \
-            PACKAGES="luci opennds sqlite3-cli luasql-sqlite3" \
+            PACKAGES="luci opennds sqlite3-cli luasql-sqlite3 lua" \
             FILES="../files"
 
       - name: Upload Firmware

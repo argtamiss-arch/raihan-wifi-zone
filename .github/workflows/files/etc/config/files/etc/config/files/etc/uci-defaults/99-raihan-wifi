@@ -1,0 +1,57 @@
+#!/bin/sh
+
+mkdir -p /etc/wifi_voucher
+chmod +x /www/portal/cgi-bin/portal /www/portal/cgi-bin/admin
+
+if [ ! -f /etc/wifi_voucher/portal.db ]; then
+	sqlite3 /etc/wifi_voucher/portal.db << 'EOF'
+CREATE TABLE packages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	price INTEGER NOT NULL,
+	duration_mins INTEGER NOT NULL,
+	up_kbps INTEGER NOT NULL,
+	down_kbps INTEGER NOT NULL
+);
+
+CREATE TABLE vouchers (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	code TEXT UNIQUE NOT NULL,
+	package_id INTEGER NOT NULL,
+	status TEXT DEFAULT 'unused',
+	used_by_mac TEXT,
+	used_at DATETIME,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE requests (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	package_id INTEGER NOT NULL,
+	method TEXT NOT NULL,
+	phone TEXT NOT NULL,
+	trxid TEXT NOT NULL,
+	client_mac TEXT NOT NULL,
+	client_ip TEXT NOT NULL,
+	status TEXT DEFAULT 'pending',
+	voucher_code TEXT,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+INSERT INTO settings (key, value) VALUES ('portal_title', 'রায়হান ওয়াইফাই জোন');
+INSERT INTO settings (key, value) VALUES ('bkash_number', '017XXXXXXXX (Personal)');
+INSERT INTO settings (key, value) VALUES ('nagad_number', '018XXXXXXXX (Personal)');
+INSERT INTO settings (key, value) VALUES ('admin_pass', 'admin123');
+
+INSERT INTO packages (name, price, duration_mins, up_kbps, down_kbps) VALUES ('১ দিন (আনলিমিটেড)', 20, 1440, 2048, 5120);
+INSERT INTO packages (name, price, duration_mins, up_kbps, down_kbps) VALUES ('৩ দিন (হাই স্পিড)', 50, 4320, 3072, 8192);
+INSERT INTO packages (name, price, duration_mins, up_kbps, down_kbps) VALUES ('৭ দিন (সাপ্তাহিক)', 100, 10080, 4096, 10240);
+INSERT INTO packages (name, price, duration_mins, up_kbps, down_kbps) VALUES ('৩০ দিন (মাসিক)', 300, 43200, 5120, 15360);
+EOF
+fi
+
+exit 0

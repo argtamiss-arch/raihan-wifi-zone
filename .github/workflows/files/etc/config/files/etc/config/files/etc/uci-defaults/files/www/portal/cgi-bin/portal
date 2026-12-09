@@ -1,0 +1,283 @@
+#!/usr/bin/lua
+
+local sqlite3 = require("luasql.sqlite3")
+local env = sqlite3.sqlite3()
+local db = env:connect("/etc/wifi_voucher/portal.db")
+
+local function clean(str)
+	if not str then return "" end
+	return str:gsub("[^%w%-%_]", "")
+end
+
+local function html_escape(s)
+	if not s then return "" end
+	return tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;")
+end
+
+local function url_decode(s)
+	if not s then return "" end
+	return s:gsub("+", " "):gsub("%%(%x%x)", function(h)
+		return string.char(tonumber(h, 16))
+	end)
+end
+
+local function parse_params(str)
+	local t = {}
+	if not str then return t end
+	for k, v in str:gmatch("([^&=]+)=([^&=]*)") do
+		t[url_decode(k)] = url_decode(v)
+	end
+	return t
+end
+
+local function get_mac(ip)
+	local f = io.open("/proc/net/arp", "r")
+	if not f then return "00:00:00:00:00:00" end
+	for line in f:lines() do
+		local arp_ip, _, _, mac = line:match("^(%S+)%s+%S+%s+%S+%s+(%S+)")
+		if arp_ip == ip then
+			f:close()
+			return mac
+		end
+	end
+	f:close()
+	return "00:00:00:00:00:00"
+end
+
+local function get_setting(key)
+	local cur = db:execute("SELECT value FROM settings WHERE key='" .. clean(key) .. "'")
+	local row = cur:fetch({}, "a")
+	cur:close()
+	return row and row.value or ""
+end
+
+local function auth_client(ip, mins, up, down)
+	local cmd = string.format("ndsctl auth %s %d %d %d >/dev/null 2>&1", ip, tonumber(mins), tonumber(up), tonumber(down))
+	os.execute(cmd)
+end
+
+local method = os.getenv("REQUEST_METHOD") or "GET"
+local query = parse_params(os.getenv("QUERY_STRING"))
+local post = {}
+if method == "POST" then
+	local len = tonumber(os.getenv("CONTENT_LENGTH")) or 0
+	if len > 0 and len < 8192 then
+		post = parse_params(io.read(len))
+	end
+end
+
+local client_ip = os.getenv("REMOTE_ADDR") or "127.0.0.1"
+if not client_ip:match("^%d+%.%d+%.%d+%.%d+$") then client_ip = "127.0.0.1" end
+local client_mac = get_mac(client_ip)
+
+local title = get_setting("portal_title")
+if title == "" then title = "রায়হান ওয়াইফাই জোন" end
+local bkash_num = get_setting("bkash_number")
+local nagad_num = get_setting("nagad_number")
+
+local err = ""
+local success_pkg = nil
+local pending_id = query.pending_id
+
+if method == "POST" and post.action == "voucher" then
+	local code = clean(post.code):upper()
+	if code == "" then
+		err = "দয়া করে সঠিক ভাউচার কোড লিখুন।"
+	else
+		local cur = db:execute(string.format(
+			"SELECT v.id, v.status, p.name, p.duration_mins, p.up_kbps, p.down_kbps FROM vouchers v JOIN packages p ON v.package_id = p.id WHERE v.code='%s'",
+			code
+		))
+		local row = cur:fetch({}, "a")
+		cur:close()
+		if not row then
+			err = "দুঃখিত! ভাউচার কোডটি সঠিক নয়।"
+		elseif row.status ~= "unused" then
+			err = "এই ভাউচার কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে বা বন্ধ আছে।"
+		else
+			db:execute(string.format(
+				"UPDATE vouchers SET status='used', used_by_mac='%s', used_at=CURRENT_TIMESTAMP WHERE id=%d",
+				client_mac, tonumber(row.id)
+			))
+			auth_client(client_ip, row.duration_mins, row.up_kbps, row.down_kbps)
+			success_pkg = row.name
+		end
+	end
+end
+
+if method == "POST" and post.action == "request" then
+	local pkg_id = tonumber(post.package_id)
+	local pay_method = (post.pay_method == "Nagad") and "Nagad" or "bKash"
+	local phone = clean(post.phone)
+	local trxid = clean(post.trxid):upper()
+
+	if not pkg_id or phone == "" or trxid == "" then
+		err = "অনুগ্রহ করে প্যাকেজ, মোবাইল নম্বর এবং TrxID সঠিকভাবে দিন।"
+	else
+		db:execute(string.format(
+			"INSERT INTO requests (package_id, method, phone, trxid, client_mac, client_ip) VALUES (%d, '%s', '%s', '%s', '%s', '%s')",
+			pkg_id, pay_method, phone, trxid, client_mac, client_ip
+		))
+		local cur = db:execute("SELECT last_insert_rowid() AS id")
+		local r = cur:fetch({}, "a")
+		cur:close()
+		pending_id = r and r.id
+	end
+end
+
+if pending_id then
+	local pid = tonumber(pending_id)
+	if pid then
+		local cur = db:execute(string.format(
+			"SELECT r.status, r.voucher_code, p.name, p.duration_mins, p.up_kbps, p.down_kbps FROM requests r JOIN packages p ON r.package_id = p.id WHERE r.id=%d AND r.client_mac='%s'",
+			pid, client_mac
+		))
+		local row = cur:fetch({}, "a")
+		cur:close()
+		if row then
+			if row.status == "approved" then
+				auth_client(client_ip, row.duration_mins, row.up_kbps, row.down_kbps)
+				success_pkg = row.name .. " (ভাউচার: " .. (row.voucher_code or "") .. ")"
+				pending_id = nil
+			elseif row.status == "rejected" then
+				err = "আপনার পেমেন্ট রিকোয়েস্টটি বাতিল করা হয়েছে। সঠিক TrxID দিয়ে আবার চেষ্টা করুন।"
+				pending_id = nil
+			end
+		end
+	end
+end
+
+local pkg_options = ""
+local pcur = db:execute("SELECT * FROM packages ORDER BY price ASC")
+local prow = pcur:fetch({}, "a")
+while prow do
+	pkg_options = pkg_options .. string.format('<option value="%d">%s - %d টাকা</option>', prow.id, html_escape(prow.name), prow.price)
+	prow = pcur:fetch({}, "a")
+end
+pcur:close()
+
+print("Content-Type: text/html; charset=utf-8\r\n\r\n")
+
+local refresh_meta = ""
+if pending_id and not success_pkg then
+	refresh_meta = string.format('<meta http-equiv="refresh" content="5;url=/cgi-bin/portal?pending_id=%d">', tonumber(pending_id))
+end
+
+print(string.format([[<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+%s
+<title>%s</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+body { background: linear-gradient(135deg, #0f172a, #1e293b); color: #f8fafc; min-height: 100vh; display: flex; justify-content: center; align-items: center; padding: 15px; }
+.card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; width: 100%%; max-width: 420px; padding: 24px; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.4); }
+.header { text-align: center; margin-bottom: 20px; }
+.header h1 { font-size: 22px; color: #38bdf8; margin-bottom: 4px; }
+.header p { font-size: 13px; color: #94a3b8; }
+.tabs { display: flex; gap: 8px; margin-bottom: 20px; background: #0f172a; padding: 5px; border-radius: 10px; }
+.tab-btn { flex: 1; padding: 10px; border: none; border-radius: 8px; background: transparent; color: #94a3b8; font-weight: 600; cursor: pointer; font-size: 14px; }
+.tab-btn.active { background: #0284c7; color: #fff; }
+.section { display: none; }
+.section.active { display: block; }
+label { display: block; font-size: 13px; color: #cbd5e1; margin-bottom: 6px; margin-top: 12px; }
+input, select { width: 100%%; padding: 12px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; outline: none; }
+input:focus, select:focus { border-color: #38bdf8; }
+.btn { width: 100%%; padding: 13px; margin-top: 18px; border: none; border-radius: 8px; background: #0284c7; color: #fff; font-size: 16px; font-weight: bold; cursor: pointer; display: block; text-decoration: none; text-align: center; }
+.btn-green { background: #16a34a; }
+.alert { padding: 12px; border-radius: 8px; margin-bottom: 15px; font-size: 14px; text-align: center; }
+.alert-err { background: rgba(220,38,38,0.2); border: 1px solid #ef4444; color: #fca5a5; }
+.alert-ok { background: rgba(22,163,74,0.2); border: 1px solid #22c55e; color: #86efac; }
+.pay-box { background: #0f172a; border: 1px dashed #475569; padding: 12px; border-radius: 8px; margin-top: 12px; font-size: 13px; line-height: 1.6; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-weight: bold; font-size: 12px; }
+.bkash { background: #e2136e; color: #fff; }
+.nagad { background: #f6921e; color: #fff; }
+</style>
+</head>
+<body>
+<div class="card">
+	<div class="header">
+		<h1>%s</h1>
+		<p>হাই-স্পিড ওয়াই-ফাই ইন্টারনেট</p>
+	</div>
+]], refresh_meta, html_escape(title), html_escape(title)))
+
+if err ~= "" then
+	print('<div class="alert alert-err">' .. html_escape(err) .. '</div>')
+end
+
+if success_pkg then
+	print(string.format([[
+		<div class="alert alert-ok">
+			<h3>ইন্টারনেট সংযোগ সফল হয়েছে!</h3>
+			<p style="margin-top:8px;">প্যাকেজ: <b>%s</b></p>
+			<p style="margin-top:6px; font-size:12px;">এখন আপনি ইন্টারনেট ব্যবহার করতে পারবেন।</p>
+			<a href="http://connectivitycheck.gstatic.com/generate_204" class="btn btn-green">ব্রাউজিং শুরু করুন</a>
+		</div>
+	]], html_escape(success_pkg)))
+elseif pending_id then
+	print(string.format([[
+		<div class="alert alert-ok">
+			<h3>অ্যাডমিন অ্যাপ্রুভালের জন্য অপেক্ষা করা হচ্ছে...</h3>
+			<p style="margin-top:8px;">রিকোয়েস্ট নম্বর: <b>#%d</b></p>
+			<p style="margin-top:6px; font-size:12px;">অ্যাডমিন অ্যাপ্রুভ করলেই ৫ সেকেন্ডের মধ্যে ইন্টারনেট অটো চালু হবে।</p>
+			<a href="/cgi-bin/portal?pending_id=%d" class="btn">স্ট্যাটাস চেক করুন</a>
+		</div>
+	]], tonumber(pending_id), tonumber(pending_id)))
+else
+	print(string.format([[
+		<div class="tabs">
+			<button class="tab-btn active" onclick="showTab('voucher', this)">ভাউচার কোড</button>
+			<button class="tab-btn" onclick="showTab('buy', this)">প্যাকেজ কিনুন</button>
+		</div>
+		<div id="voucher" class="section active">
+			<form method="POST" action="/cgi-bin/portal">
+				<input type="hidden" name="action" value="voucher">
+				<label>আপনার ভাউচার কোডটি লিখুন:</label>
+				<input type="text" name="code" placeholder="যেমন: WF-A1B2C3" required autocomplete="off">
+				<button type="submit" class="btn">কানেক্ট করুন</button>
+			</form>
+		</div>
+		<div id="buy" class="section">
+			<form method="POST" action="/cgi-bin/portal">
+				<input type="hidden" name="action" value="request">
+				<label>প্যাকেজ সিলেক্ট করুন:</label>
+				<select name="package_id" required>%s</select>
+				<div class="pay-box">
+					<p><span class="badge bkash">bKash</span> Send Money: <b>%s</b></p>
+					<p><span class="badge nagad">Nagad</span> Send Money: <b>%s</b></p>
+					<p style="color:#94a3b8; font-size:11px; margin-top:4px;">* ইন্টারনেট না থাকলে *247# বা *167# ডায়াল করে সেন্ড মানি করুন এবং নিচে TrxID দিন।</p>
+				</div>
+				<label>পেমেন্ট মাধ্যম:</label>
+				<select name="pay_method">
+					<option value="bKash">বিকাশ (bKash)</option>
+					<option value="Nagad">নগদ (Nagad)</option>
+				</select>
+				<label>যে নম্বর থেকে টাকা পাঠিয়েছেন:</label>
+				<input type="text" name="phone" placeholder="01XXXXXXXXX" required>
+				<label>TrxID (ট্রানজেকশন আইডি):</label>
+				<input type="text" name="trxid" placeholder="যেমন: BHC7K2L9M1" required>
+				<button type="submit" class="btn btn-green">রিকোয়েস্ট পাঠান</button>
+			</form>
+		</div>
+	]], pkg_options, html_escape(bkash_num), html_escape(nagad_num)))
+end
+
+print([[
+</div>
+<script>
+function showTab(id, btn) {
+	document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+	document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+	document.getElementById(id).classList.add('active');
+	btn.classList.add('active');
+}
+</script>
+</body>
+</html>
+]])
+
+db:close()
+env:close()

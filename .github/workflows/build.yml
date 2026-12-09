@@ -1,0 +1,35 @@
+name: Build Raihan WiFi Zone Firmware
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libncurses5-dev gawk git libssl-dev gettext zlib1g-dev swig unzip time rsync python3
+
+      - name: Download OpenWrt ImageBuilder
+        run: |
+          wget https://downloads.openwrt.org/releases/23.05.5/targets/ramips/mt7621/openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64.tar.xz
+          tar -xf openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64.tar.xz
+
+      - name: Build Firmware Image
+        run: |
+          chmod +x files/etc/uci-defaults/99-raihan-wifi files/www/portal/cgi-bin/portal files/www/portal/cgi-bin/admin
+          cd openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64
+          make image PROFILE="cudy_wr1300-v1" \
+            PACKAGES="luci opennds sqlite3-cli luasql-sqlite3" \
+            FILES="../files"
+
+      - name: Upload Firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: raihan-wifi-zone-cudy-wr1300-v1
+          path: openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64/bin/targets/ramips/mt7621/*sysupgrade.bin

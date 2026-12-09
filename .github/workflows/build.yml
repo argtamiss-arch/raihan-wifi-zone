@@ -17,7 +17,7 @@ jobs:
 
       - name: Download OpenWrt ImageBuilder
         run: |
-          wget https://downloads.openwrt.org/releases/23.05.5/targets/ramips/mt7621/openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64.tar.xz
+          wget --tries=10 --waitretry=15 --retry-on-http-error=500,502,503,504 https://downloads.openwrt.org/releases/23.05.5/targets/ramips/mt7621/openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64.tar.xz
           tar -xf openwrt-imagebuilder-23.05.5-ramips-mt7621.Linux-x86_64.tar.xz
 
       - name: Prepare Files & Build Firmware Image

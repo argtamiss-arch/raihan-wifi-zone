@@ -1,7 +1,7 @@
 #!/bin/sh
 
 mkdir -p /etc/wifi_voucher
-chmod +x /www/portal/cgi-bin/portal /www/portal/cgi-bin/admin
+chmod +x /www/cgi-bin/portal /www/cgi-bin/admin
 
 if [ ! -f /etc/wifi_voucher/portal.db ]; then
 	sqlite3 /etc/wifi_voucher/portal.db << 'EOF'
